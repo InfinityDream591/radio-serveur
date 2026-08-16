@@ -1,0 +1,104 @@
+// ============================================================
+//  RADIO POLICE - Serveur de mise en relation (signaling)
+//  Sert la page web ET relaie les connexions WebRTC.
+//  Aucune voix ne passe par ce serveur : l'audio est direct
+//  entre les joueurs (peer-to-peer). Le serveur ne fait que
+//  "presenter" les gens entre eux.
+// ============================================================
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { WebSocketServer } = require('ws');
+
+const PORT = process.env.PORT || 8080;
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.ico': 'image/x-icon',
+  '.png': 'image/png',
+};
+
+// ---- Petit serveur de fichiers (la page radio) ----
+const server = http.createServer((req, res) => {
+  let urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  if (urlPath === '/') urlPath = '/index.html';
+  const filePath = path.join(PUBLIC_DIR, path.normalize(urlPath));
+  if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('Forbidden'); }
+  fs.readFile(filePath, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('Not found'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(filePath)] || 'application/octet-stream' });
+    res.end(data);
+  });
+});
+
+// ---- Signaling WebRTC via WebSocket ----
+const wss = new WebSocketServer({ server });
+
+// rooms: Map<canal, Map<clientId, {ws, name}>>
+const rooms = new Map();
+let nextId = 1;
+
+const send = (ws, obj) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj)); };
+
+function broadcast(room, obj, exceptId) {
+  const peers = rooms.get(room);
+  if (!peers) return;
+  for (const [id, peer] of peers) if (id !== exceptId) send(peer.ws, obj);
+}
+
+function leave(ws) {
+  if (!ws.room) return;
+  const peers = rooms.get(ws.room);
+  if (peers) {
+    peers.delete(ws.id);
+    broadcast(ws.room, { type: 'peer-left', id: ws.id }, ws.id);
+    if (peers.size === 0) rooms.delete(ws.room);
+  }
+  ws.room = null;
+}
+
+wss.on('connection', (ws) => {
+  ws.id = String(nextId++);
+  ws.room = null;
+
+  ws.on('message', (raw) => {
+    let msg; try { msg = JSON.parse(raw); } catch { return; }
+
+    if (msg.type === 'join') {
+      leave(ws);
+      const room = String(msg.room || 'canal-1').slice(0, 40);
+      const name = String(msg.name || 'Unité').slice(0, 24);
+      ws.room = room; ws.name = name;
+      if (!rooms.has(room)) rooms.set(room, new Map());
+      const peers = rooms.get(room);
+      // On envoie au nouveau la liste des présents : c'est LUI qui initie les appels.
+      const existing = [...peers.entries()].map(([id, p]) => ({ id, name: p.name }));
+      peers.set(ws.id, { ws, name });
+      send(ws, { type: 'joined', id: ws.id, peers: existing });
+      broadcast(room, { type: 'peer-joined', id: ws.id, name }, ws.id);
+      return;
+    }
+
+    if (msg.type === 'signal') {
+      const peers = rooms.get(ws.room);
+      if (!peers) return;
+      const target = peers.get(String(msg.to));
+      if (target) send(target.ws, { type: 'signal', from: ws.id, data: msg.data });
+      return;
+    }
+
+    if (msg.type === 'talking') {
+      broadcast(ws.room, { type: 'talking', id: ws.id, on: !!msg.on }, ws.id);
+      return;
+    }
+  });
+
+  ws.on('close', () => leave(ws));
+  ws.on('error', () => leave(ws));
+});
+
+server.listen(PORT, () => console.log(`Radio en ligne sur le port ${PORT}`));
