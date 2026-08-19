@@ -64,6 +64,8 @@ function leave(ws) {
 wss.on('connection', (ws) => {
   ws.id = String(nextId++);
   ws.room = null;
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });   // le client a répondu au ping : connexion vivante
 
   ws.on('message', (raw) => {
     let msg; try { msg = JSON.parse(raw); } catch { return; }
@@ -72,14 +74,15 @@ wss.on('connection', (ws) => {
       leave(ws);
       const room = String(msg.room || 'canal-1').slice(0, 40);
       const name = String(msg.name || 'Unité').slice(0, 24);
-      ws.room = room; ws.name = name;
+      const grade = String(msg.grade || '').slice(0, 24);
+      ws.room = room; ws.name = name; ws.grade = grade;
       if (!rooms.has(room)) rooms.set(room, new Map());
       const peers = rooms.get(room);
       // On envoie au nouveau la liste des présents : c'est LUI qui initie les appels.
-      const existing = [...peers.entries()].map(([id, p]) => ({ id, name: p.name }));
-      peers.set(ws.id, { ws, name });
+      const existing = [...peers.entries()].map(([id, p]) => ({ id, name: p.name, grade: p.grade }));
+      peers.set(ws.id, { ws, name, grade });
       send(ws, { type: 'joined', id: ws.id, peers: existing });
-      broadcast(room, { type: 'peer-joined', id: ws.id, name }, ws.id);
+      broadcast(room, { type: 'peer-joined', id: ws.id, name, grade }, ws.id);
       return;
     }
 
@@ -100,5 +103,17 @@ wss.on('connection', (ws) => {
   ws.on('close', () => leave(ws));
   ws.on('error', () => leave(ws));
 });
+
+// Heartbeat : toutes les 30 s on "ping" chaque client. S'il n'a pas répondu
+// depuis le tour précédent, sa connexion est morte (jeu fermé, réseau coupé) :
+// on le retire de son salon et on ferme, pour éviter les "fantômes".
+const HEARTBEAT = setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) { leave(ws); return ws.terminate(); }
+    ws.isAlive = false;
+    try { ws.ping(); } catch (e) {}
+  });
+}, 30000);
+wss.on('close', () => clearInterval(HEARTBEAT));
 
 server.listen(PORT, () => console.log(`Radio en ligne sur le port ${PORT}`));
