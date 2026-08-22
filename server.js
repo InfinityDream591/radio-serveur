@@ -14,6 +14,21 @@ const { WebSocketServer } = require('ws');
 const PORT = process.env.PORT || 8080;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
+// ===== Licences =====
+// LICENSE_KEYS : liste des clés valides (variable d'environnement, séparées par virgule/espace).
+// LICENSE_ENFORCE=1 : exige une clé valide pour rejoindre la radio (protection forte).
+const LICENSE_KEYS = (process.env.LICENSE_KEYS || 'RPRP-DEMO-0000-0000').split(/[\s,]+/).filter(Boolean);
+const LICENSE_ENFORCE = process.env.LICENSE_ENFORCE === '1';
+const bindings = {};   // clé -> empreinte machine (en mémoire ; réinitialisé au redémarrage du serveur)
+function licenseCheck(key, machine) {
+  if (!key || !LICENSE_KEYS.includes(key)) return { valid: false, reason: 'invalid' };
+  if (machine) {
+    if (bindings[key] && bindings[key] !== machine) return { valid: false, reason: 'other_machine' };
+    bindings[key] = machine;
+  }
+  return { valid: true };
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -25,6 +40,13 @@ const MIME = {
 // ---- Petit serveur de fichiers (la page radio) ----
 const server = http.createServer((req, res) => {
   let urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  // ---- Vérification de licence (activation de l'appli) ----
+  if (urlPath === '/license') {
+    let q; try { q = new URL(req.url, 'http://x').searchParams; } catch (e) { q = new URLSearchParams(); }
+    const r = licenseCheck((q.get('key') || '').trim(), (q.get('machine') || '').trim());
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    return res.end(JSON.stringify(r));
+  }
   if (urlPath === '/') urlPath = '/index.html';
   const filePath = path.join(PUBLIC_DIR, path.normalize(urlPath));
   if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('Forbidden'); }
@@ -71,6 +93,10 @@ wss.on('connection', (ws) => {
     let msg; try { msg = JSON.parse(raw); } catch { return; }
 
     if (msg.type === 'join') {
+      if (LICENSE_ENFORCE) {
+        const lr = licenseCheck(String(msg.license || '').trim(), String(msg.machine || '').trim());
+        if (!lr.valid) { send(ws, { type: 'license-refused', reason: lr.reason }); try { ws.close(); } catch (e) {} return; }
+      }
       leave(ws);
       const room = String(msg.room || 'canal-1').slice(0, 40);
       const name = String(msg.name || 'Unité').slice(0, 24);
